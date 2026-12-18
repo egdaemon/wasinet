@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
@@ -55,7 +56,9 @@ func compileAndRun(ctx context.Context, t *testing.T, path string, n wnetruntime
 		os.Stderr,
 	).WithStdout(
 		os.Stdout,
-	).WithSysNanotime().WithSysWalltime().WithRandSource(rand.Reader)
+	).WithSysNanotime().WithSysWalltime().WithRandSource(rand.Reader).WithNanosleep(func(ns int64) {
+		time.Sleep(time.Duration(ns))
+	})
 
 	mcfg = cfg(mcfg)
 
@@ -402,4 +405,51 @@ func TestSetsockoptTimeval(t *testing.T) {
 	// a deadline in the past must not become zero (no timeout): it is the smallest timeout.
 	require.Equal(t, timeval{name: syscall.SO_RCVTIMEO, usec: 1}, got[4])
 	require.Equal(t, timeval{name: syscall.SO_SNDTIMEO, usec: 1}, got[5])
+}
+
+// TestDialWhileReading is the regression test for the guest spinning on EAGAIN: a goroutine blocked reading
+// an idle connection kept the guest scheduler from ever polling, so a concurrent dial only completed when its
+// context expired.
+func TestDialWhileReading(t *testing.T) {
+	ctx, done := testx.WithDeadline(t)
+	defer done()
+
+	idle, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer idle.Close()
+
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer target.Close()
+
+	for _, l := range []net.Listener{idle, target} {
+		go func(l net.Listener) {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close() // held open, never written to.
+			}
+		}(l)
+	}
+
+	require.NoError(t, compileAndRun(ctx, t, testx.Fixture("example8", "main.go"), slowconnect{Socket: wnetruntime.Unrestricted()}, func(mc wazero.ModuleConfig) wazero.ModuleConfig {
+		return mc.WithArgs("guest", idle.Addr().String(), target.Addr().String())
+	}))
+}
+
+// slowconnect makes every connect behave like one to a remote host: it returns EINPROGRESS and the
+// connection is only established 100ms later. A loopback connect completes inside the call, so the guest
+// would never have to wait for it.
+type slowconnect struct {
+	wnetruntime.Socket
+}
+
+func (t slowconnect) Connect(ctx context.Context, fd int, sa unix.Sockaddr) error {
+	time.AfterFunc(100*time.Millisecond, func() {
+		_ = t.Socket.Connect(context.Background(), fd, sa)
+	})
+
+	return unix.EINPROGRESS
 }

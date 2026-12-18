@@ -13,6 +13,7 @@ import (
 	"github.com/egdaemon/wasinet/wasinet/internal/errorsx"
 	"github.com/egdaemon/wasinet/wasinet/stdlib/wasip1net"
 	"github.com/egdaemon/wasinet/wasinet/stdlib/wasip1syscall"
+	"github.com/egdaemon/wasinet/wasinet/wasipoll"
 )
 
 // Dialer is a type similar to net.Dialer but it uses the dial functions defined
@@ -328,6 +329,7 @@ func dialAddr(ctx context.Context, addr net.Addr) (_ net.Conn, err error) {
 		return wasip1net.Conn(af, sotype, wasip1net.Socket(uintptr(fd)))
 	}
 
+	sysfd := fd
 	sconn := wasip1net.Socket(uintptr(fd))
 	fd = -1 // now the sconn owns the file descriptor
 	defer func() {
@@ -342,56 +344,39 @@ func dialAddr(ctx context.Context, addr net.Addr) (_ net.Conn, err error) {
 		return wasip1net.Conn(af, sotype, sconn)
 	}
 
-	rawConn, err := sconn.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
+	// wait for the connect to finish. each wait is sliced so a cancelled context is noticed.
+	timeout := 3 * wasipoll.Frequency
+	deadline, hasdeadline := ctx.Deadline()
 
-	errch := make(chan error)
-	go func() {
-		var err error
-		cerr := rawConn.Write(func(fd uintptr) bool {
-			var value int
-			value, err = wasip1syscall.GetSockoptInt(int(fd), SOL_SOCKET, wasip1syscall.SO_ERROR)
-			if err != nil {
-				return true // done
-			}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, context.Cause(ctx)
+		}
 
-			switch ffierrors.Errno(err) {
-			case syscall.EINPROGRESS, syscall.EINTR:
-				return false // continue
-			case syscall.EISCONN:
-				err = nil
-				return true
-			case ffierrors.ErrnoSuccess():
-				// The net poller can wake up spuriously. Check that we are
-				// are really connected.
-				_, err := wasip1syscall.Getpeername(int(fd))
-				return err == nil
-			default:
-				err = syscall.Errno(value)
-				return true
-			}
-		})
-		errch <- errorsx.Compact(err, cerr)
-	}()
-
-	select {
-	case err := <-errch:
+		value, err := wasip1syscall.GetSockoptInt(sysfd, SOL_SOCKET, wasip1syscall.SO_ERROR)
 		if err != nil {
-			sconn.Close()
 			return nil, os.NewSyscallError("connect", err)
 		}
-	case <-ctx.Done():
-		// This should interrupt the async connect operation handled by the
-		// goroutine.
-		sconn.Close()
-		// Wait for the goroutine to complete, we can safely discard the
-		// error here because we don't care about the socket anymore.
-		<-errch
 
-		return nil, context.Cause(ctx)
+		switch errno := syscall.Errno(value); errno {
+		case 0:
+			// the host can report no error before the connection is established, confirm it.
+			if _, err := wasip1syscall.Getpeername(sysfd); err == nil {
+				return wasip1net.Conn(af, sotype, sconn)
+			}
+		case syscall.EINPROGRESS, syscall.EINTR:
+		case syscall.EISCONN:
+			return wasip1net.Conn(af, sotype, sconn)
+		default:
+			return nil, os.NewSyscallError("connect", errno)
+		}
+
+		if hasdeadline {
+			timeout = time.Until(deadline)
+		}
+
+		if err := wasipoll.Wait(timeout, sysfd, wasipoll.Write); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, os.NewSyscallError("connect", err)
+		}
 	}
-
-	return wasip1net.Conn(af, sotype, sconn)
 }
