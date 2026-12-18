@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/egdaemon/wasinet/wasinet"
 	"github.com/egdaemon/wasinet/wasinet/testx"
@@ -83,6 +84,39 @@ func TestDialUnix(t *testing.T) {
 	ctx, done := testx.WithDeadline(t)
 	defer done()
 	checkDial(ctx, t, listenstream(t, "unix", filepath.Join(t.TempDir(), "socket")))
+}
+
+func TestDialerFallbackDelay(t *testing.T) {
+	li := listenstream(t, "tcp4", "127.0.0.1:0")
+
+	t.Run("positive delay", func(t *testing.T) {
+		ctx, done := testx.WithDeadline(t)
+		defer done()
+
+		conn, err := (&wasinet.Dialer{FallbackDelay: 300 * time.Millisecond}).DialContext(ctx, "tcp", li.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+
+	t.Run("negative delay dials serially", func(t *testing.T) {
+		ctx, done := testx.WithDeadline(t)
+		defer done()
+
+		conn, err := (&wasinet.Dialer{FallbackDelay: -1}).DialContext(ctx, "tcp", li.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+
+	t.Run("cancelled context fails", func(t *testing.T) {
+		ctx, done := testx.WithDeadline(t)
+		defer done()
+
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		_, err := (&wasinet.Dialer{FallbackDelay: 300 * time.Millisecond}).DialContext(ctx, "tcp", li.Addr().String())
+		require.Error(t, err)
+	})
 }
 
 func TestDialTCPNoService(t *testing.T) {
